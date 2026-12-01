@@ -133,7 +133,7 @@ def admin_reset():
                       "share_ledger", "ledger", "accounts"):
             db.execute(f"DELETE FROM {table}")
         db.execute(
-            "UPDATE pool_state SET nav = 0, total_shares = '0' WHERE id = 1"
+            "UPDATE pool_state SET nav = '0', total_shares = '0' WHERE id = 1"
         )
         db.commit()
         seed_sample(db)

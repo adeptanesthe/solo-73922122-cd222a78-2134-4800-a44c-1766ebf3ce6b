@@ -53,6 +53,78 @@ def fresh_app():
     return app, tmp.name
 
 
+LEGACY_SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE pool_state (id INTEGER PRIMARY KEY CHECK (id = 1),
+    nav INTEGER NOT NULL, total_shares TEXT NOT NULL);
+CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE share_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id), delta TEXT NOT NULL,
+    balance_after TEXT NOT NULL, reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE loans (loan_no TEXT PRIMARY KEY, writeoff_amount INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE loss_allocations (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES loans(loan_no),
+    account_id INTEGER NOT NULL REFERENCES accounts(id), loss INTEGER NOT NULL,
+    share_ratio TEXT NOT NULL, UNIQUE (loan_no, account_id));
+CREATE TABLE recoveries (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES loans(loan_no), serial_no TEXT NOT NULL,
+    amount INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (loan_no, serial_no));
+CREATE TABLE claims (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_no TEXT NOT NULL REFERENCES loans(loan_no),
+    account_id INTEGER NOT NULL REFERENCES accounts(id), amount INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (loan_no, account_id));
+CREATE TABLE ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+    ref TEXT NOT NULL, amount INTEGER, detail TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')));
+"""
+
+
+def make_legacy_db() -> str:
+    """构造旧版（金额列 INTEGER）库：样例初始账 + 一笔已领 5 的旧账。"""
+    import sqlite3
+
+    path = os.path.join(tempfile.mkdtemp(), "pool.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(LEGACY_SCHEMA)
+    conn.execute("INSERT INTO pool_state VALUES (1, 150, '300')")
+    for name in ("Alice", "Bob", "Carol"):
+        conn.execute("INSERT INTO accounts (name) VALUES (?)", (name,))
+    for account_id in (1, 2, 3):
+        conn.execute(
+            "INSERT INTO share_ledger (account_id, delta, balance_after, reason) "
+            "VALUES (?, '100', '100', 'subscribe')", (account_id,),
+        )
+    conn.execute("INSERT INTO loans VALUES ('L-1001', 100, datetime('now'))")
+    conn.execute("INSERT INTO loans VALUES ('L-1002', 50, datetime('now'))")
+    for account_id, loss, ratio in ((1, 34, "1/3"), (2, 33, "1/3"), (3, 33, "1/3")):
+        conn.execute(
+            "INSERT INTO loss_allocations (loan_no, account_id, loss, share_ratio) "
+            "VALUES ('L-1001', ?, ?, ?)", (account_id, loss, ratio),
+        )
+    for account_id, loss, ratio in ((1, 17, "1/3"), (2, 17, "1/3"), (3, 16, "1/3")):
+        conn.execute(
+            "INSERT INTO loss_allocations (loan_no, account_id, loss, share_ratio) "
+            "VALUES ('L-1002', ?, ?, ?)", (account_id, loss, ratio),
+        )
+    conn.execute(
+        "INSERT INTO recoveries (loan_no, serial_no, amount) VALUES ('L-1001', 'R-001', 20)"
+    )
+    conn.execute(
+        "INSERT INTO claims (loan_no, account_id, amount) VALUES ('L-1001', 1, 5)"
+    )
+    conn.execute(
+        "INSERT INTO ledger (kind, ref, amount, detail) "
+        "VALUES ('writeoff', 'L-1001', 100, '旧流水')"
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
 def main() -> int:
     global PASS
     app, db_path = fresh_app()
@@ -271,6 +343,120 @@ def main() -> int:
         check("HTTP 重置样例", resp.status_code, 200)
         check("重置后回到样例 NAV=150",
               services.get_state(get_db())["nav"], 150)
+
+        print("== 12. 跨 int64 上限：18 位小数代币最小单位申购/核销/回款/领款 ==")
+        UNIT = 10**18
+        LIMIT = 2**63 - 1
+        # 样例 NAV=150、总份额 300（净值 1/2）；两笔约 5 枚（5e18 最小单位）
+        services.subscribe(db, "Big1", 5 * UNIT)
+        state = services.get_state(db)
+        check("第一笔 NAV 精确（仍在 int64 内）",
+              state["nav"] == 150 + 5 * UNIT, True)
+        # 第二笔曾因 pool_state.nav INTEGER 溢出而报错
+        services.subscribe(db, "Big1", 5 * UNIT)
+        state = services.get_state(db)
+        check("第二笔 5e18 后 NAV 超 int64 且精确",
+              state["nav"] == 150 + 10 * UNIT and state["nav"] > LIMIT, True)
+        check("第二笔后总份额精确（净值仍 1/2）",
+              services.get_state(db)["total_shares"],
+              Fraction(300 + 20 * UNIT))
+        check("每份净值仍 1/2", services.nav_per_share(state), Fraction(1, 2))
+        big_id = db.execute("SELECT id FROM accounts WHERE name='Big1'").fetchone()["id"]
+        check("Big1 份额精确", services.share_balance(db, big_id),
+              Fraction(20 * UNIT))
+
+        # 核销一笔本金 5e18：按持份比例分摊，合计必须精确等于核销额
+        services.writeoff(db, "L-BIG", 5 * UNIT)
+        state = services.get_state(db)
+        check("大额核销后 NAV 精确", state["nav"], 150 + 5 * UNIT)
+        loan = next(x for x in services.loan_rows(db) if x["loan_no"] == "L-BIG")
+        check("大额核销额精确", loan["writeoff_amount"], 5 * UNIT)
+        check("大额分摊合计等于核销额",
+              sum(a["loss"] for a in loan["allocations"]), 5 * UNIT)
+
+        # 分次回款：每笔单独也很大，累计以核销额为限
+        ok, _ = services.add_recovery(db, "L-BIG", "BR-1", 3 * UNIT)
+        check("大额首笔回款入账", ok, True)
+        ok, _ = services.add_recovery(db, "L-BIG", "BR-2", 2 * UNIT)
+        check("大额第二笔回款入账", ok, True)
+        expect_error("大额累计超核销额退回",
+                     lambda: services.add_recovery(db, "L-BIG", "BR-3", 1),
+                     "超过核销额")
+        # 重送同流水同金额只入一次；差一个单位退回
+        ok, msg = services.add_recovery(db, "L-BIG", "BR-2", 2 * UNIT)
+        check("大额同流水重送幂等", ok, False)
+        expect_error("大额同流水差一单位退回",
+                     lambda: services.add_recovery(db, "L-BIG", "BR-2", 2 * UNIT + 1),
+                     "内容变更")
+        db_recovered = sum(
+            int(r["amount"]) for r in db.execute(
+                "SELECT amount FROM recoveries WHERE loan_no='L-BIG'").fetchall()
+        )
+        check("大额回款累计仍为核销额", db_recovered, 5 * UNIT)
+
+        # 领款：按原损失占比，扣已领；领完代管余额只剩整数尾差
+        big_alloc = {a["account_id"]: a for a in loan["allocations"]}
+        for acc_id, alloc in big_alloc.items():
+            before_claim = services.entitlement(db, "L-BIG", acc_id)
+            check(f"大额应领户{acc_id} = floor(回款×占比)",
+                  before_claim["claimable"],
+                  (5 * UNIT * Fraction(alloc["loss"], 5 * UNIT)).numerator
+                  // (5 * UNIT * Fraction(alloc["loss"], 5 * UNIT)).denominator)
+        for acc_id in big_alloc:
+            services.claim(db, "L-BIG", acc_id)
+        loan = next(x for x in services.loan_rows(db) if x["loan_no"] == "L-BIG")
+        check("大额领款后应领全清零",
+              sum(a["claimable"] for a in loan["allocations"]), 0)
+        check("大额领款后代管仅剩尾差（小于户数）",
+              0 <= loan["custody_left"] < len(loan["allocations"]), True)
+        check("大额代管余额精确 = 回款 - 已领",
+              loan["custody_left"],
+              5 * UNIT - sum(a["claimed"] for a in loan["allocations"]))
+
+        # 页面准确展示超大数值
+        home = client.get("/")
+        page = home.data.decode()
+        check("页面显示大额回款", str(5 * UNIT) in page, True)
+        check("页面显示大额代管余额", str(loan["custody_left"]) in page, True)
+        check("页面显示大额已领", str(loan["allocations"][0]["claimed"]) in page, True)
+
+        print("== 13. 旧版 INTEGER 库自动迁移 + 重启续用 ==")
+        legacy_path = make_legacy_db()
+        app_legacy = create_app(database=legacy_path)
+        with app_legacy.app_context():
+            ldb = get_db()
+            types = {r["name"]: r["type"].upper()
+                     for r in ldb.execute("PRAGMA table_info(loans)")}
+            check("旧库金额列迁移为 TEXT", types["writeoff_amount"], "TEXT")
+            check("迁移保留旧 NAV", services.get_state(ldb)["nav"], 150)
+            check("迁移保留旧总份额",
+                  services.get_state(ldb)["total_shares"], Fraction(300))
+            old_loan = next(x for x in services.loan_rows(ldb)
+                            if x["loan_no"] == "L-1001")
+            check("迁移保留旧回款", old_loan["recovered"], 20)
+            check("迁移保留旧已领",
+                  {a["account_id"]: a["claimed"] for a in old_loan["allocations"]},
+                  {1: 5, 2: 0, 3: 0})
+            check("旧案可继续领款",
+                  services.claim(ldb, "L-1001", 2) != "", True)
+            check("旧案领后应领清零",
+                  services.entitlement(ldb, "L-1001", 2)["claimable"], 0)
+            # 跨上限续写仍然精确
+            services.subscribe(ldb, "LegacyBig", 5 * UNIT)
+            services.subscribe(ldb, "LegacyBig", 5 * UNIT)
+            check("迁移后跨上限申购精确",
+                  services.get_state(ldb)["nav"], 150 + 10 * UNIT)
+        # 模拟重启：关连接后再建应用，账目与结构保持
+        app_legacy2 = create_app(database=legacy_path)
+        with app_legacy2.app_context():
+            ldb = get_db()
+            check("重启后 NAV 保持", services.get_state(ldb)["nav"],
+                  150 + 10 * UNIT)
+            check("重启后旧案可查", any(
+                x["loan_no"] == "L-1001" for x in services.loan_rows(ldb)), True)
+            check("重启后旧案仍可领款", services.entitlement(
+                ldb, "L-1001", 3)["claimable"], 6)
+        os.unlink(legacy_path)
 
     for p in (db_path,):
         try:

@@ -2,7 +2,9 @@
 
 一个纯内网运行的借贷池记账网页：运营员按贷款号登记核销，池内各户按核销时持份比例分摊损失；
 支持按当前份额净值申购/赎回整数金额、按贷款号+流水号登记分次回款、各户按原损失占比领回。
-全部份额、净值、比例使用 Python `Fraction` 精确分数存储与运算，金额一律整数，SQLite 留账。
+全部份额、净值、比例使用 Python `Fraction` 精确分数存储与运算；**金额一律任意精度整数**，
+在 SQLite 中以十进制 TEXT 存放，不受有符号 64 位（`2^63-1`）限制，18 位小数代币的最小单位
+（如单笔 5×10^18）可精确记账。
 
 ## 一、实现内容
 
@@ -17,27 +19,43 @@
 | 按贷款号+流水号登记正整数回款；追回款单独入账，不计入池净值 | `add_recovery` 入 `recoveries` 表，NAV 完全不动；页面单列“追回款代管余额” |
 | 可领 = floor(本案累计回款 × 原损失占比) − 已领，尾差留案 | `entitlement`；占比直接用 `loss/writeoff_amount` 快照分数 |
 | 退池照领，新份额不分旧款 | 领款资格只认 `loss_allocations` 快照，与当前份额无关；新户不在表中即拒 |
-| 同流水重送只入一次；改内容或累计超核销额则退回，账面照旧 | `(loan_no, serial_no)` 唯一约束；同金额重送幂等返回提示，改金额/超额抛错回滚；拒单写 `ledger(kind='reject')` |
+| 同流水重送只入一次；改内容（差一个单位也算）或累计超核销额则退回，账面照旧 | `(loan_no, serial_no)` 唯一约束；同金额重送幂等返回提示，金额不同/超额抛错回滚；拒单写 `ledger(kind='reject')` |
 | SQLite 留账，网页可查净值、应领额并领款 | 全量事件写 `ledger`（含拒单）；单页看板展示 NAV、份额净值、每户应领、回款与流水 |
+| 大额精确记账（单笔金额、池净资产、每案累计回款均可超 `2^63-1`） | 金额列全部 `TEXT`，`services.py` 中 `_money_text`/`_money`/`_sum_recoveries`/`_add_claim` 统一在 Python 侧做任意精度整数运算，不用 SQL 的 `SUM`/`amount = amount + ?`（会退化为 64 位/浮点） |
+| 旧 SQLite 数据卷直接续用 | `app/db.py` 启动时检测金额列声明，非 TEXT 则在同一事务内 改名→建新表→搬移→删旧表，AUTOINCREMENT 序列、外键、WAL 全部保留 |
 
 ### 数据模型（`app/db.py`）
 
-- `pool_state`：单行，池净资产（整数）+ 总份额（分数文本）
+- `pool_state`：单行，池净资产（十进制 TEXT）+ 总份额（分数文本）
 - `accounts` / `share_ledger`：户号（自增，户号即升序 tie-break 键）与份额变动流水
-- `loans` / `loss_allocations`：核销案件与分摊快照（损失整数 + 当时比例分数）
+- `loans` / `loss_allocations`：核销案件与分摊快照（损失文本整数 + 当时比例分数）
 - `recoveries`：回款流水，`(loan_no, serial_no)` 唯一
-- `claims`：每案每户一条累计领款（UPSERT）
+- `claims`：每案每户一条累计领款（读改写由 `_add_claim` 精确累加）
 - `ledger`：统一事件流水，`kind` 含 subscribe/redeem/writeoff/recovery/claim/**reject**
+
+`PRAGMA user_version = 2` 标记当前结构（金额列 TEXT）；金额列清单集中在 `MONEY_COLUMNS`。
+
+### 大额金额的存储与迁移
+
+- 入库：所有金额 `str(int(value))` 写 TEXT；出库：`int(str(raw))` 还原任意精度整数。
+  旧库中 INTEGER 落库的值同样能读出，读取函数对两种形态都兼容。
+- 累计值（回款合计、已领合计）在 Python 侧求和在写；核销分摊、应领计算全用 Python `int`/`Fraction`。
+- 旧库迁移：`init_db()` 检测到金额列非 TEXT 亲和性时，关闭外键与 `legacy_alter_table`，
+  单事务内对每张金额表 `RENAME → CREATE → INSERT SELECT → DROP`；SQLite 的 TEXT 亲和性会把
+  旧 INTEGER 精确转成十进制文本，不丢精度、不改行号。目标表已存在（上次中断）时以在线表为准；
+  仅有 `__legacy` 而无在线表时续做迁移。
 
 ### 并发与事务
 
 所有写操作经进程内 `threading.RLock` 串行化，并在 SQLite 上开 `BEGIN IMMEDIATE`；
-任一校验失败即 rollback，账面不变，仅额外提交一条 reject 流水。WAL 模式 + 外键约束。
+任一校验失败即 rollback，账面不变，仅额外提交一条 reject 流水。WAL 模式 + 外键约束，
+连接设 `busy_timeout=5000`。
 
 ### 页面（`app/templates/index.html`，无前端依赖）
 
 单页看板：池况卡片（NAV、总份额、每份额净值、代管追回款）、申购、账户份额与赎回、
 核销表单、案件分摊与每户应领/领款（含“一键领全部可领”）、回款登记、全量留账、样例重置。
+大额数字按完整十进制显示（不做浮点或科学计数），分数另附近似小数仅为展示。
 写操作全部 POST + Post/Redirect/Get，失败原因经 flash 展示。
 
 ### 内置合成样例（`app/sample.py`，空库启动自动播种）
@@ -57,6 +75,8 @@ docker compose up --build
 ```
 
 SQLite 库落在命名卷 `pool-data`（容器内 `/data/pool.db`），重启不丢账。
+**旧版数据卷可直接续用**：容器启动时 `init_db()` 会把旧库的 INTEGER 金额列原地迁移为 TEXT，
+旧账、户号、领款记录全部保留，无需导出导入或手工改库。
 
 ### 本地直接运行
 
@@ -68,10 +88,10 @@ DEFI_DB=/path/to/pool.db python wsgi.py
 
 ## 三、实测结果
 
-环境无 Docker 守护进程，已用本机 Python 3.11 + Flask 3.1.3 实测（Dockerfile/Compose 配置已交付，
-可在有 Docker 的环境直接 `up --build`）。
+环境无 Docker 守护进程，已用本机 Python 3.11（SQLite 3.40.1）+ Flask 3.1.3 实测
+（Dockerfile/Compose 配置已交付，`docker-compose.yml` 已做 YAML 解析校验，可在有 Docker 的环境直接 `up --build`）。
 
-### 自动化核对：`python3 tests/run_tests.py` → **67 项断言全部通过**
+### 自动化核对：`python3 tests/run_tests.py` → **102 项断言全部通过**
 
 覆盖：
 
@@ -90,21 +110,35 @@ DEFI_DB=/path/to/pool.db python wsgi.py
 10. 空池 1 资产 = 1 份、空池净值 1
 11. HTTP 冒烟：首页 200、PRG 302、超额回款拒单且 `ledger` 留 reject 明细、
     重送幂等提示、申购、重置回样例 NAV=150
+12. **跨 int64 上限（18 位小数代币最小单位）**：连续两笔 5×10^18 申购（第二笔后 NAV
+    = 10000000000000000150 > 2^63-1）、总份额/净值精确；5×10^18 核销分摊合计精确等于核销额；
+    3×10^18 + 2×10^18 分次回款、累计超 1 单位退回、同流水同额幂等、差 1 单位退回；
+    按占比领款后应领清零、代管余额 = 回款 − 已领（仅剩整数尾差）；页面完整显示大额数字
+13. **旧版 INTEGER 库迁移**：旧库（含样例账、一笔已领 5 的旧账）打开后金额列变为 TEXT，
+    NAV/份额/回款/已领原值不变；旧案可继续领款；迁移后跨上限续写精确；重启后账目与结构保持
 
 ### 真实 HTTP 冒烟（curl + 实跑服务 + 直查 SQLite）
 
 - 302 PRG 跳转正常；非法核销返回“已拒单并留账”，`ledger` 中可查到对应 reject 行
-- 同流水重送前后 `recoveries` 行数不变（幂等）
-- 账户净值上限赎回成功（户1 赎回 4，注销 100 份，NAV 20→16、总份额 500→400）
+- 同流水重送前后 `recoveries` 行数不变（幂等）；差一个单位报送返回“内容变更，整笔退回”
+- 大额流程：旧库启动 → 两笔 5×10^18 申购（页面 NAV 显示 `10000000000000000150`）→
+  5×10^18 核销 → 3×10^18、2×10^18 两笔回款 → 一键领款 `4999999999999999925` →
+  旧案 `L-1001` 继续领款 6；SQLite 中金额均为 TEXT，`PRAGMA integrity_check` 为 ok
+- 迁移后 `sqlite_sequence` 保留，新增回款/领款/账户不撞旧自增主键
 - 页面同时展示精确分数（如 `1/2`）与近似小数，小数仅作展示
 
 ## 四、余项与边界说明
 
 1. **未做登录鉴权**：定位为离线内网运营工具，所有写操作无身份校验；如需多角色可在反代或 Flask 层加认证。
 2. **内置为 Flask 开发服务器**（单进程、线程内 RLock 串行写）；高并发部署建议换 gunicorn 单实例 + 多线程，
-   不要多 worker 多进程（进程锁会失效，需改用 SQLite  busy_timeout/写事务兜底）。
+   不要多 worker 多进程（进程锁会失效，需改用 SQLite busy_timeout/写事务兜底）。
 3. **赎回取整**：只接受整数金额，可赎上限为账户净值向下取整；全户赎清后理论上可能留下不足 1 的
    资产/份额零头，属整数记账的固有尾差。
 4. **领款尾差**：`floor` 产生的尾差永久留在案件代管账，只有后续回款让累计额跨过下一个整数门槛时才会释放。
 5. **无定时任务/外部数据源**：完全离线，所有数据来自页面登记；时间戳取 SQLite `datetime('now')`（UTC）。
-6. 环境限制：当前沙箱无 Docker，Compose 文件仅做 YAML/结构自检，未实际构建镜像。
+6. **环境限制**：当前沙箱无 Docker 守护进程，`docker compose up --build` 未实际执行；
+   Compose 配置（端口 8000、命名卷 `pool-data`、`DEFI_DB=/data/pool.db`）与原有网页入口保持不变。
+7. **余额上限**：金额为任意精度整数，理论无上限；受 Python 3.11+ 对大整数字符串转换位数的
+   默认限制（4300 位），超长输入按“金额过大”拒单，日常代币量级远低于此。
+8. **旧库迁移一次性**：迁移在首次启动时完成并写 `PRAGMA user_version = 2`；如从备份恢复旧库，
+   再次启动会自动重做迁移，不需要额外脚本。

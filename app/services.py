@@ -23,10 +23,26 @@ def _pos_int(raw: str | int, label: str) -> int:
     else:
         if raw is None or not _DIGITS.match(str(raw).strip()):
             raise ServiceError(f"{label}必须是正整数")
-        value = int(str(raw).strip())
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            # 超出 Python 十进制转换上限等极端输入，按非法金额拒单
+            raise ServiceError(f"{label}必须是正整数（数值过大）") from None
     if value <= 0:
         raise ServiceError(f"{label}必须是正整数")
     return value
+
+
+def _money_text(value: int) -> str:
+    """金额入库一律十进制 TEXT，任意精度，不受有符号 64 位限制。"""
+    return str(int(value))
+
+
+def _money(raw) -> int:
+    """读出金额文本 / 旧库整数，返回任意精度 int；NULL 视为 0。"""
+    if raw is None:
+        return 0
+    return int(str(raw).strip())
 
 
 def _nonempty(raw: str, label: str) -> str:
@@ -38,15 +54,23 @@ def _nonempty(raw: str, label: str) -> str:
 
 # ---------- 基础读取 ----------
 
+def _sum_recoveries(db: sqlite3.Connection, loan_no: str) -> int:
+    """SQLite SUM 会把 TEXT 金额转成浮点/64 位，故在 Python 侧做任意精度求和。"""
+    rows = db.execute(
+        "SELECT amount FROM recoveries WHERE loan_no = ?", (loan_no,)
+    ).fetchall()
+    return sum((_money(row["amount"]) for row in rows), 0)
+
+
 def get_state(db: sqlite3.Connection) -> dict:
     row = db.execute("SELECT nav, total_shares FROM pool_state WHERE id = 1").fetchone()
-    return {"nav": row["nav"], "total_shares": text_to_frac(row["total_shares"])}
+    return {"nav": _money(row["nav"]), "total_shares": text_to_frac(row["total_shares"])}
 
 
 def _save_state(db: sqlite3.Connection, nav: int, total_shares: Fraction) -> None:
     db.execute(
         "UPDATE pool_state SET nav = ?, total_shares = ? WHERE id = 1",
-        (nav, frac_to_text(total_shares)),
+        (_money_text(nav), frac_to_text(total_shares)),
     )
 
 
@@ -82,7 +106,7 @@ def _log(db: sqlite3.Connection, kind: str, ref: str, detail: str,
          amount: int | None = None) -> None:
     db.execute(
         "INSERT INTO ledger (kind, ref, amount, detail) VALUES (?, ?, ?, ?)",
-        (kind, ref, amount, detail),
+        (kind, ref, None if amount is None else _money_text(amount), detail),
     )
 
 
@@ -235,13 +259,13 @@ def writeoff(db: sqlite3.Connection, loan_no_raw: str, amount_raw: str | int) ->
             allocations = _allocate(amount, holders, state["total_shares"])
             db.execute(
                 "INSERT INTO loans (loan_no, writeoff_amount) VALUES (?, ?)",
-                (loan_no, amount),
+                (loan_no, _money_text(amount)),
             )
             for item in allocations:
                 db.execute(
                     "INSERT INTO loss_allocations (loan_no, account_id, loss, share_ratio) "
                     "VALUES (?, ?, ?, ?)",
-                    (loan_no, item["account_id"], item["loss"],
+                    (loan_no, item["account_id"], _money_text(item["loss"]),
                      frac_to_text(item["ratio"])),
                 )
             _save_state(db, state["nav"] - amount, state["total_shares"])
@@ -274,42 +298,41 @@ def add_recovery(db: sqlite3.Connection, loan_no_raw: str, serial_raw: str,
             ).fetchone()
             if loan is None:
                 raise ServiceError(f"贷款 {loan_no} 尚未核销，不能登记回款")
+            writeoff_amount = _money(loan["writeoff_amount"])
             dup = db.execute(
                 "SELECT amount FROM recoveries WHERE loan_no = ? AND serial_no = ?",
                 (loan_no, serial_no),
             ).fetchone()
             if dup is not None:
-                if dup["amount"] == amount:
+                dup_amount = _money(dup["amount"])
+                if dup_amount == amount:
                     # 同流水同内容重送：幂等，不二次入账、不记拒单
                     db.rollback()
                     return False, (
                         f"流水 {serial_no} 已登记且金额相同，重复报送只入一次，账面照旧"
                     )
                 raise ServiceError(
-                    f"流水 {serial_no} 已登记金额 {dup['amount']}，"
+                    f"流水 {serial_no} 已登记金额 {dup_amount}，"
                     "报送内容变更，整笔退回，账面照旧"
                 )
-            recovered = db.execute(
-                "SELECT COALESCE(SUM(amount), 0) AS s FROM recoveries WHERE loan_no = ?",
-                (loan_no,),
-            ).fetchone()["s"]
-            if recovered + amount > loan["writeoff_amount"]:
+            recovered = _sum_recoveries(db, loan_no)
+            if recovered + amount > writeoff_amount:
                 raise ServiceError(
                     f"累计回款 {recovered + amount} 将超过核销额 "
-                    f"{loan['writeoff_amount']}，整笔退回，账面照旧"
+                    f"{writeoff_amount}，整笔退回，账面照旧"
                 )
             db.execute(
                 "INSERT INTO recoveries (loan_no, serial_no, amount) VALUES (?, ?, ?)",
-                (loan_no, serial_no, amount),
+                (loan_no, serial_no, _money_text(amount)),
             )
             _log(db, "recovery", f"{loan_no}/{serial_no}",
                  f"回款 {amount} 入追回款代管账（不计入池净值），"
-                 f"本案累计 {recovered + amount}/{loan['writeoff_amount']}",
+                 f"本案累计 {recovered + amount}/{writeoff_amount}",
                  amount)
             db.commit()
             return True, (
                 f"回款入账：贷款 {loan_no} 流水 {serial_no} 金额 {amount}，"
-                f"本案累计 {recovered + amount}/{loan['writeoff_amount']}（代管，不计净值）"
+                f"本案累计 {recovered + amount}/{writeoff_amount}（代管，不计净值）"
             )
         except Exception:
             db.rollback()
@@ -318,10 +341,27 @@ def add_recovery(db: sqlite3.Connection, loan_no_raw: str, serial_raw: str,
 
 # ---------- 领款 ----------
 
+def _add_claim(db: sqlite3.Connection, loan_no: str, account_id: int, amount: int) -> None:
+    """累加领款。金额为 TEXT，不能交给 SQL 的 +（会转浮点/64 位），在 Python 精确相加。"""
+    row = db.execute(
+        "SELECT amount FROM claims WHERE loan_no = ? AND account_id = ?",
+        (loan_no, account_id),
+    ).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT INTO claims (loan_no, account_id, amount) VALUES (?, ?, ?)",
+            (loan_no, account_id, _money_text(amount)),
+        )
+    else:
+        db.execute(
+            "UPDATE claims SET amount = ? WHERE loan_no = ? AND account_id = ?",
+            (_money_text(_money(row["amount"]) + amount), loan_no, account_id),
+        )
+
+
 def entitlement(db: sqlite3.Connection, loan_no: str, account_id: int) -> dict | None:
     row = db.execute(
         "SELECT la.loss, la.share_ratio, l.writeoff_amount, "
-        "  COALESCE((SELECT SUM(amount) FROM recoveries r WHERE r.loan_no = l.loan_no), 0) AS recovered, "
         "  COALESCE((SELECT amount FROM claims c WHERE c.loan_no = l.loan_no "
         "            AND c.account_id = ?), 0) AS claimed "
         "FROM loss_allocations la JOIN loans l ON l.loan_no = la.loan_no "
@@ -330,16 +370,21 @@ def entitlement(db: sqlite3.Connection, loan_no: str, account_id: int) -> dict |
     ).fetchone()
     if row is None:
         return None
+    loss = _money(row["loss"])
+    writeoff_amount = _money(row["writeoff_amount"])
+    recovered = _sum_recoveries(db, loan_no)
+    claimed = _money(row["claimed"])
     # 可领 = floor(累计回款 × 原损失占比) - 已领；尾差留在本案
-    ratio = Fraction(row["loss"], row["writeoff_amount"])
-    gross = (row["recovered"] * ratio).numerator // (row["recovered"] * ratio).denominator
-    claimable = gross - row["claimed"]
+    ratio = Fraction(loss, writeoff_amount)
+    gross_exact = Fraction(recovered) * ratio
+    gross = gross_exact.numerator // gross_exact.denominator
+    claimable = gross - claimed
     return {
-        "loss": row["loss"],
+        "loss": loss,
         "ratio": text_to_frac(row["share_ratio"]),
-        "recovered": row["recovered"],
-        "writeoff_amount": row["writeoff_amount"],
-        "claimed": row["claimed"],
+        "recovered": recovered,
+        "writeoff_amount": writeoff_amount,
+        "claimed": claimed,
         "claimable": claimable,
     }
 
@@ -359,11 +404,7 @@ def claim(db: sqlite3.Connection, loan_no_raw: str, account_id_raw: str | int) -
             if info["claimable"] <= 0:
                 raise ServiceError("暂无可领金额（尾差留在本案，待后续回款）")
             amount = info["claimable"]
-            db.execute(
-                "INSERT INTO claims (loan_no, account_id, amount) VALUES (?, ?, ?) "
-                "ON CONFLICT(loan_no, account_id) DO UPDATE SET amount = amount + excluded.amount",
-                (loan_no, account_id, amount),
-            )
+            _add_claim(db, loan_no, account_id, amount)
             _log(db, "claim", f"{loan_no}/account:{account_id}",
                  f"{account['name']} 领回 {amount}（本案累计已领 {info['claimed'] + amount}）",
                  amount)
@@ -392,12 +433,7 @@ def claim_all(db: sqlite3.Connection, account_id_raw: str | int) -> str:
                 info = entitlement(db, loan_no, account_id)
                 if info and info["claimable"] > 0:
                     amount = info["claimable"]
-                    db.execute(
-                        "INSERT INTO claims (loan_no, account_id, amount) VALUES (?, ?, ?) "
-                        "ON CONFLICT(loan_no, account_id) DO UPDATE SET "
-                        "amount = amount + excluded.amount",
-                        (loan_no, account_id, amount),
-                    )
+                    _add_claim(db, loan_no, account_id, amount)
                     _log(db, "claim", f"{loan_no}/account:{account_id}",
                          f"{account['name']} 领回 {amount}（一键领取）", amount)
                     paid_total += amount
@@ -441,12 +477,12 @@ def account_rows(db: sqlite3.Connection) -> list[dict]:
 
 def loan_rows(db: sqlite3.Connection) -> list[dict]:
     loans = db.execute(
-        "SELECT l.loan_no, l.writeoff_amount, "
-        "  COALESCE((SELECT SUM(amount) FROM recoveries r WHERE r.loan_no = l.loan_no), 0) AS recovered "
-        "FROM loans l ORDER BY l.loan_no"
+        "SELECT loan_no, writeoff_amount FROM loans ORDER BY loan_no"
     ).fetchall()
     out = []
     for loan in loans:
+        writeoff_amount = _money(loan["writeoff_amount"])
+        recovered = _sum_recoveries(db, loan["loan_no"])
         allocs = db.execute(
             "SELECT la.account_id, a.name, la.loss, la.share_ratio, "
             "  COALESCE(c.amount, 0) AS claimed "
@@ -457,34 +493,46 @@ def loan_rows(db: sqlite3.Connection) -> list[dict]:
         ).fetchall()
         alloc_view = []
         for al in allocs:
-            ratio = Fraction(al["loss"], loan["writeoff_amount"])
-            gross = (loan["recovered"] * ratio)
+            loss = _money(al["loss"])
+            claimed = _money(al["claimed"])
+            ratio = Fraction(loss, writeoff_amount)
+            gross = Fraction(recovered) * ratio
             gross_floor = gross.numerator // gross.denominator
             alloc_view.append({
                 "account_id": al["account_id"], "name": al["name"],
-                "loss": al["loss"], "ratio": text_to_frac(al["share_ratio"]),
-                "claimed": al["claimed"],
-                "claimable": gross_floor - al["claimed"],
+                "loss": loss, "ratio": text_to_frac(al["share_ratio"]),
+                "claimed": claimed,
+                "claimable": gross_floor - claimed,
             })
         out.append({
             "loan_no": loan["loan_no"],
-            "writeoff_amount": loan["writeoff_amount"],
-            "recovered": loan["recovered"],
-            "custody_left": loan["recovered"]
-                - sum(al["claimed"] for al in alloc_view),
+            "writeoff_amount": writeoff_amount,
+            "recovered": recovered,
+            "custody_left": recovered - sum(al["claimed"] for al in alloc_view),
             "allocations": alloc_view,
         })
     return out
 
 
-def recovery_rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
-    return db.execute(
+def recovery_rows(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute(
         "SELECT loan_no, serial_no, amount, created_at "
         "FROM recoveries ORDER BY id"
     ).fetchall()
+    return [
+        {"loan_no": r["loan_no"], "serial_no": r["serial_no"],
+         "amount": _money(r["amount"]), "created_at": r["created_at"]}
+        for r in rows
+    ]
 
 
-def ledger_rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
-    return db.execute(
+def ledger_rows(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute(
         "SELECT id, kind, ref, amount, detail, created_at FROM ledger ORDER BY id"
     ).fetchall()
+    return [
+        {"id": r["id"], "kind": r["kind"], "ref": r["ref"],
+         "amount": None if r["amount"] is None else _money(r["amount"]),
+         "detail": r["detail"], "created_at": r["created_at"]}
+        for r in rows
+    ]
