@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# SQLite 本地库
+*.db
+*.db-wal
+*.db-shm
+
+# 杂项
+.venv/
+.DS_Store

@@ -1,0 +1,16 @@
+services:
+  defi-pool:
+    build: .
+    image: offline-defi-pool:latest
+    container_name: offline-defi-pool
+    ports:
+      - "8000:8000"
+    environment:
+      DEFI_DB: /data/pool.db
+      SECRET_KEY: change-me-in-production
+    volumes:
+      - pool-data:/data
+    restart: unless-stopped
+
+volumes:
+  pool-data:

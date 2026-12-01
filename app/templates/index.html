@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>离线 DeFi 借贷池 · 核销/申赎/回款/领款</title>
+<style>
+:root { --bg:#f5f6f8; --card:#fff; --line:#e3e6ea; --ink:#1f2933; --muted:#6b7280;
+        --ok:#0f7b3f; --err:#b42318; --info:#1d4ed8; }
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.5 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+       background:var(--bg); color:var(--ink); }
+header { background:#10243e; color:#fff; padding:18px 28px; }
+header h1 { margin:0 0 4px; font-size:20px; }
+header p { margin:0; color:#b8c4d4; font-size:13px; }
+main { max-width:1180px; margin:24px auto; padding:0 20px 60px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; margin-bottom:20px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+.card .k { color:var(--muted); font-size:12px; }
+.card .v { font-size:22px; font-weight:650; margin-top:4px; word-break:break-all; }
+.card .s { color:var(--muted); font-size:12px; margin-top:4px; word-break:break-all; }
+section.block { background:var(--card); border:1px solid var(--line); border-radius:10px;
+                padding:18px 20px; margin-bottom:18px; }
+section.block h2 { margin:0 0 12px; font-size:16px; }
+form.inline { display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; }
+label { font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
+input { padding:7px 10px; border:1px solid var(--line); border-radius:7px; font-size:14px; min-width:130px; }
+button { padding:8px 14px; border:0; border-radius:7px; background:#2563eb; color:#fff;
+         font-size:14px; cursor:pointer; }
+button.ghost { background:#eef2ff; color:#1e3a8a; }
+button.danger { background:#fff; color:var(--err); border:1px solid #f3b0aa; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; background:#fafbfc; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+.pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; }
+.pill.ok { background:#e7f6ec; color:var(--ok); }
+.pill.err { background:#fdebe9; color:var(--err); }
+.pill.info { background:#e8efff; color:var(--info); }
+.flash { padding:10px 14px; border-radius:8px; margin-bottom:12px; font-size:13px; }
+.flash.ok { background:#e7f6ec; color:var(--ok); border:1px solid #b6e2c4; }
+.flash.err { background:#fdebe9; color:var(--err); border:1px solid #f3c2bd; }
+.flash.info { background:#e8efff; color:var(--info); border:1px solid #c2d4fb; }
+.muted { color:var(--muted); }
+.loan { border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:14px; }
+.loan h3 { margin:0 0 8px; font-size:14px; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+@media (max-width:900px) { .grid2 { grid-template-columns:1fr; } }
+code { background:#f1f3f5; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>离线 DeFi 借贷池</h1>
+  <p>SQLite 留账 · 份额/净值/占比均为精确分数（页面小数仅作展示）· 追回款代管不计净值</p>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+      <div class="flash {{ category }}"><span class="pill {{ category }}">{{ '成功' if category=='ok' else ('提示' if category=='info' else '失败') }}</span> {{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="cards" id="pool">
+    <div class="card"><div class="k">池净资产 NAV（整数）</div><div class="v">{{ state.nav }}</div>
+      <div class="s">核销入账即扣减；追回回款不计入</div></div>
+    <div class="card"><div class="k">总份额（精确分数）</div><div class="v">{{ state.total_shares|ft }}</div>
+      <div class="s">≈ {{ state.total_shares|fd }}</div></div>
+    <div class="card"><div class="k">每份额净值</div>
+      <div class="v">{% if nps is none %}—{% else %}{{ nps|ft }}{% endif %}</div>
+      <div class="s">{% if nps is none %}空池：每单位资产换 1 份{% else %}≈ {{ nps|fd }}{% endif %}</div></div>
+    <div class="card"><div class="k">追回款代管余额</div>
+      <div class="v">{{ loans|sum(attribute='custody_left') }}</div>
+      <div class="s">全部案件未领尾差合计，独立于池资产</div></div>
+  </div>
+
+  <section class="block" id="subscribe">
+    <h2>申购（按当前份额净值，整数金额；空池 1 资产 = 1 份）</h2>
+    <form class="inline" method="post" action="{{ url_for('main.subscribe') }}">
+      <label>户名（新户自动开户）<input name="name" required placeholder="如 Dave"></label>
+      <label>申购正整数金额<input name="amount" required inputmode="numeric"></label>
+      <button type="submit">提交申购</button>
+    </form>
+  </section>
+
+  <section class="block" id="accounts">
+    <h2>账户与份额</h2>
+    <table>
+      <thead><tr><th>户号</th><th>户名</th><th class="num">持有份额（分数）</th>
+        <th class="num">账户净值</th><th>赎回（整数金额）</th><th>领款</th></tr></thead>
+      <tbody>
+      {% for a in accounts %}
+        <tr>
+          <td>{{ a.id }}</td><td>{{ a.name }}</td>
+          <td class="num">{{ a.shares|ft }}<div class="muted">≈ {{ a.shares|fd }}</div></td>
+          <td class="num">{{ a.value_text }}</td>
+          <td>
+            <form class="inline" method="post" action="{{ url_for('main.redeem') }}">
+              <input type="hidden" name="account_id" value="{{ a.id }}">
+              <input name="amount" required inputmode="numeric" placeholder="整数金额" style="min-width:110px">
+              <button class="ghost" type="submit">赎回</button>
+            </form>
+          </td>
+          <td>
+            <form class="inline" method="post" action="{{ url_for('main.claim_all') }}">
+              <input type="hidden" name="account_id" value="{{ a.id }}">
+              <button class="ghost" type="submit">一键领全部可领</button>
+            </form>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">暂无账户</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="block" id="writeoff">
+    <h2>贷款核销（每贷款号仅一次；正整数且严格小于池净资产，入账即扣 NAV）</h2>
+    <form class="inline" method="post" action="{{ url_for('main.writeoff') }}">
+      <label>贷款号<input name="loan_no" required placeholder="如 L-1003"></label>
+      <label>核销正整数金额<input name="amount" required inputmode="numeric"></label>
+      <button type="submit">登记核销</button>
+    </form>
+  </section>
+
+  <section class="block" id="loans">
+    <h2>核销案件 / 损失分摊 / 应领与领款</h2>
+    <p class="muted" style="margin-top:0">分摊规则：按核销时持份比例，先向下取整，差额按余数从大到小各补一单位，同余数按户号升序。
+      可领 = floor(本案累计回款 × 原损失占比) − 已领，尾差留案；退池照领，新份额不分旧款。</p>
+    {% for loan in loans %}
+      <div class="loan">
+        <h3>贷款 {{ loan.loan_no }} ｜核销 {{ loan.writeoff_amount }}
+          ｜累计回款 {{ loan.recovered }} ｜代管未领 {{ loan.custody_left }}</h3>
+        <table>
+          <thead><tr><th>户号</th><th>户名</th><th class="num">原损失</th>
+            <th class="num">原损失占比（核销时持份比例）</th><th class="num">累计已领</th>
+            <th class="num">当前应领</th><th>操作</th></tr></thead>
+          <tbody>
+          {% for al in loan.allocations %}
+            <tr>
+              <td>{{ al.account_id }}</td><td>{{ al.name }}</td>
+              <td class="num">{{ al.loss }}</td>
+              <td class="num">{{ al.ratio|ft }}</td>
+              <td class="num">{{ al.claimed }}</td>
+              <td class="num"><strong>{{ al.claimable }}</strong></td>
+              <td>
+                <form class="inline" method="post" action="{{ url_for('main.claims') }}">
+                  <input type="hidden" name="loan_no" value="{{ loan.loan_no }}">
+                  <input type="hidden" name="account_id" value="{{ al.account_id }}">
+                  <button class="ghost" type="submit" {% if al.claimable <= 0 %}disabled{% endif %}>领款</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="muted">暂无核销案件</p>
+    {% endfor %}
+  </section>
+
+  <section class="block" id="recoveries">
+    <h2>回款登记（追回款单独入账，不计入池净值）</h2>
+    <form class="inline" method="post" action="{{ url_for('main.recoveries') }}">
+      <label>贷款号<input name="loan_no" required placeholder="如 L-1001"></label>
+      <label>流水号<input name="serial_no" required placeholder="如 R-002"></label>
+      <label>正整数回款金额<input name="amount" required inputmode="numeric"></label>
+      <button type="submit">登记回款</button>
+    </form>
+    <p class="muted">同一贷款号+流水号重送且金额相同：只入一次（幂等）；改金额或累计超过核销额：整笔退回，账面照旧并留拒单账。</p>
+    <table style="margin-top:10px">
+      <thead><tr><th>贷款号</th><th>流水号</th><th class="num">金额</th><th>入账时间</th></tr></thead>
+      <tbody>
+      {% for r in recoveries %}
+        <tr><td>{{ r.loan_no }}</td><td>{{ r.serial_no }}</td>
+          <td class="num">{{ r.amount }}</td><td>{{ r.created_at }}</td></tr>
+      {% else %}
+        <tr><td colspan="4" class="muted">暂无回款</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="block" id="ledger">
+    <h2>SQLite 留账流水（含拒单）</h2>
+    <table>
+      <thead><tr><th>#</th><th>类型</th><th>引用</th><th class="num">金额</th>
+        <th>说明</th><th>时间</th></tr></thead>
+      <tbody>
+      {% for e in ledger|reverse %}
+        <tr><td>{{ e.id }}</td><td><span class="pill {% if e.kind=='reject' %}err{% else %}info{% endif %}">{{ e.kind|kind_label }}</span></td>
+          <td><code>{{ e.ref }}</code></td>
+          <td class="num">{{ e.amount if e.amount is not none else '—' }}</td>
+          <td>{{ e.detail }}</td><td>{{ e.created_at }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="block">
+    <h2>运维</h2>
+    <form class="inline" method="post" action="{{ url_for('main.admin_reset') }}"
+          onsubmit="return confirm('确认清空全部数据并重置为内置合成样例？');">
+      <button class="danger" type="submit">重置为内置合成样例</button>
+    </form>
+  </section>
+</main>
+</body>
+</html>
